@@ -1,0 +1,80 @@
+# NOTE: This is the real production workflow from the private Ming Astra repo,
+# mirrored here for the engineering case study. It lives under pipeline/ (not
+# .github/workflows/) so it does not execute in this repo. Only this header
+# comment was added; nothing else is modified.
+
+name: Build & Publish to deploy branch
+
+# Vite compiles JSX at build time, but Hostinger's git auto-deploy only COPIES
+# files (it can't run `npm run build`). So this Action builds dist/ and pushes
+# the compiled output to a dedicated `deploy` branch. Hostinger's git
+# integration is pointed at `deploy` and pulls it into public_html on every
+# push — restoring the near-instant push-to-deploy flow without FTP.
+#
+# The `deploy` branch root = built files only (+ the pre-launch auth gate), so
+# raw source and internal .md/docs never reach public_html (plan task 1D.5).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # allow manual runs from the Actions tab
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write # required for the action to push the deploy branch
+
+jobs:
+  build-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Regression harness: engine anchors (validated vs 黃曆 / Cafe Astrology /
+      # Meeus) + i18n EN/DE/ZH key parity. A red test BLOCKS the deploy — an
+      # engine change that breaks a verified fact must never reach production.
+      - name: Test (engine anchors + i18n parity)
+        run: npm test
+
+      # SEC.3 — vulnerability scan. Non-blocking (|| true): surfaces advisories
+      # in the log without letting an upstream CVE freeze deploys; Dependabot
+      # (.github/dependabot.yml) opens the actual fix PRs.
+      - name: Audit dependencies (advisory only)
+        run: npm audit --omit=dev || true
+
+      - name: Build
+        run: npm run build
+
+      # PERMANENT — keep after launch. The security .htaccess (Section B: strict
+      # CSP + response headers + the .md/.jsx/.env/docs deny rules that stop
+      # internal source, plans and secrets from ever being served) MUST ship on
+      # every deploy. Kept as its own step, decoupled from the temporary gate
+      # below, so removing the gate at 1D.6 can never accidentally drop it.
+      # PERMANENT — keep after launch. Ships the security .htaccess (Section B:
+      # strict CSP + response headers + the .md/.jsx/.env/docs deny rules that
+      # stop internal source, plans and secrets from ever being served) on every
+      # deploy. The pre-launch Basic-Auth gate was removed at 1D.6 (2026-07-09).
+      - name: Include security .htaccess (permanent — keep after launch)
+        run: cp .htaccess dist/
+
+      - name: Publish dist/ to the deploy branch
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./dist
+          publish_branch: deploy
+          force_orphan: true # keep deploy as a single clean commit (no history bloat)
+          enable_jekyll: true # do NOT add a .nojekyll file (this isn't GitHub Pages)
+          commit_message: "deploy: ${{ github.sha }}"
